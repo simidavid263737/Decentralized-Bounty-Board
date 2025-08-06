@@ -11,6 +11,7 @@
 (define-constant err-already-rated (err u109))
 (define-constant err-not-completed (err u110))
 (define-constant err-invalid-rating (err u111))
+(define-constant err-bounty-expired (err u112))
 
 (define-data-var next-bounty-id uint u1)
 (define-data-var platform-fee-rate uint u250)
@@ -25,7 +26,8 @@
     assignee: (optional principal),
     status: (string-ascii 20),
     created-at: uint,
-    completed-at: (optional uint)
+    completed-at: (optional uint),
+    expires-at: uint
   }
 )
 
@@ -97,6 +99,13 @@
   )
 )
 
+(define-read-only (is-bounty-expired (bounty-id uint))
+  (match (get-bounty bounty-id)
+    bounty (> burn-block-height (get expires-at bounty))
+    false
+  )
+)
+
 (define-private (update-user-stats-created (user principal) (amount uint))
   (let ((current-stats (get-user-stats user)))
     (map-set user-stats
@@ -133,9 +142,10 @@
   )
 )
 
-(define-public (create-bounty (title (string-ascii 100)) (description (string-ascii 500)) (reward uint))
+(define-public (create-bounty (title (string-ascii 100)) (description (string-ascii 500)) (reward uint) (duration uint))
   (let ((bounty-id (var-get next-bounty-id)))
     (asserts! (> reward u0) err-invalid-amount)
+    (asserts! (> duration u0) err-invalid-amount)
     (try! (stx-transfer? reward tx-sender (as-contract tx-sender)))
     (map-set bounties
       { bounty-id: bounty-id }
@@ -147,7 +157,8 @@
         assignee: none,
         status: "open",
         created-at: burn-block-height,
-        completed-at: none
+        completed-at: none,
+        expires-at: (+ burn-block-height duration)
       }
     )
     (update-user-stats-created tx-sender reward)
@@ -159,6 +170,7 @@
 (define-public (apply-for-bounty (bounty-id uint) (message (string-ascii 200)))
   (let ((bounty (unwrap! (get-bounty bounty-id) err-not-found)))
     (asserts! (is-eq (get status bounty) "open") err-invalid-status)
+    (asserts! (not (is-bounty-expired bounty-id)) err-bounty-expired)
     (asserts! (not (is-eq tx-sender (get creator bounty))) err-self-assignment)
     (asserts! (is-none (get-application bounty-id tx-sender)) err-already-exists)
     (map-set bounty-applications
@@ -176,6 +188,7 @@
   (let ((bounty (unwrap! (get-bounty bounty-id) err-not-found)))
     (asserts! (is-eq tx-sender (get creator bounty)) err-unauthorized)
     (asserts! (is-eq (get status bounty) "open") err-invalid-status)
+    (asserts! (not (is-bounty-expired bounty-id)) err-bounty-expired)
     (asserts! (is-some (get-application bounty-id assignee)) err-not-found)
     (map-set bounties
       { bounty-id: bounty-id }
@@ -287,6 +300,22 @@
     )
     (let ((rated-user (if (is-eq tx-sender (get creator bounty)) assignee (get creator bounty))))
       (update-user-rating rated-user rating)
+    )
+    (ok true)
+  )
+)
+
+(define-public (expire-bounty (bounty-id uint))
+  (let (
+    (bounty (unwrap! (get-bounty bounty-id) err-not-found))
+    (reward (get reward bounty))
+  )
+    (asserts! (is-bounty-expired bounty-id) err-invalid-status)
+    (asserts! (or (is-eq (get status bounty) "open") (is-eq (get status bounty) "assigned")) err-invalid-status)
+    (try! (as-contract (stx-transfer? reward tx-sender (get creator bounty))))
+    (map-set bounties
+      { bounty-id: bounty-id }
+      (merge bounty { status: "expired" })
     )
     (ok true)
   )
