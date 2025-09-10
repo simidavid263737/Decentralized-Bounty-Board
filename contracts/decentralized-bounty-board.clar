@@ -12,6 +12,9 @@
 (define-constant err-not-completed (err u110))
 (define-constant err-invalid-rating (err u111))
 (define-constant err-bounty-expired (err u112))
+(define-constant err-milestone-not-found (err u113))
+(define-constant err-milestone-completed (err u114))
+(define-constant err-invalid-milestone-count (err u115))
 
 (define-data-var next-bounty-id uint u1)
 (define-data-var platform-fee-rate uint u250)
@@ -27,7 +30,9 @@
     status: (string-ascii 20),
     created-at: uint,
     completed-at: (optional uint),
-    expires-at: uint
+    expires-at: uint,
+    milestone-count: uint,
+    milestones-completed: uint
   }
 )
 
@@ -56,6 +61,17 @@
   {
     rating: uint,
     rated-at: uint
+  }
+)
+
+(define-map milestones
+  { bounty-id: uint, milestone-id: uint }
+  {
+    description: (string-ascii 200),
+    reward: uint,
+    status: (string-ascii 20),
+    submitted-at: (optional uint),
+    completed-at: (optional uint)
   }
 )
 
@@ -106,6 +122,24 @@
   )
 )
 
+(define-read-only (get-milestone (bounty-id uint) (milestone-id uint))
+  (map-get? milestones { bounty-id: bounty-id, milestone-id: milestone-id })
+)
+
+(define-read-only (get-bounty-progress (bounty-id uint))
+  (match (get-bounty bounty-id)
+    bounty {
+      total-milestones: (get milestone-count bounty),
+      completed-milestones: (get milestones-completed bounty),
+      progress-percentage: (if (is-eq (get milestone-count bounty) u0)
+        u0
+        (/ (* (get milestones-completed bounty) u100) (get milestone-count bounty))
+      )
+    }
+    { total-milestones: u0, completed-milestones: u0, progress-percentage: u0 }
+  )
+)
+
 (define-private (update-user-stats-created (user principal) (amount uint))
   (let ((current-stats (get-user-stats user)))
     (map-set user-stats
@@ -142,6 +176,71 @@
   )
 )
 
+(define-public (create-bounty-with-milestones 
+  (title (string-ascii 100)) 
+  (description (string-ascii 500)) 
+  (reward uint) 
+  (duration uint)
+  (milestone-descriptions (list 10 (string-ascii 200)))
+  (milestone-rewards (list 10 uint))
+)
+  (let (
+    (bounty-id (var-get next-bounty-id))
+    (milestone-count (len milestone-descriptions))
+    (total-milestone-rewards (fold + milestone-rewards u0))
+  )
+    (asserts! (> reward u0) err-invalid-amount)
+    (asserts! (> duration u0) err-invalid-amount)
+    (asserts! (and (> milestone-count u0) (<= milestone-count u10)) err-invalid-milestone-count)
+    (asserts! (is-eq (len milestone-descriptions) (len milestone-rewards)) err-invalid-milestone-count)
+    (asserts! (is-eq total-milestone-rewards reward) err-invalid-amount)
+    (try! (stx-transfer? reward tx-sender (as-contract tx-sender)))
+    (map-set bounties
+      { bounty-id: bounty-id }
+      {
+        creator: tx-sender,
+        title: title,
+        description: description,
+        reward: reward,
+        assignee: none,
+        status: "open",
+        created-at: burn-block-height,
+        completed-at: none,
+        expires-at: (+ burn-block-height duration),
+        milestone-count: milestone-count,
+        milestones-completed: u0
+      }
+    )
+    (fold create-milestone-entry (map make-milestone-data milestone-descriptions milestone-rewards) { bounty-id: bounty-id, index: u0 })
+    (update-user-stats-created tx-sender reward)
+    (var-set next-bounty-id (+ bounty-id u1))
+    (ok bounty-id)
+  )
+)
+
+(define-private (make-milestone-data (description (string-ascii 200)) (reward uint))
+  { description: description, reward: reward }
+)
+
+(define-private (create-milestone-entry 
+  (milestone-data { description: (string-ascii 200), reward: uint })
+  (acc { bounty-id: uint, index: uint })
+)
+  (begin
+    (map-set milestones
+      { bounty-id: (get bounty-id acc), milestone-id: (get index acc) }
+      {
+        description: (get description milestone-data),
+        reward: (get reward milestone-data),
+        status: "pending",
+        submitted-at: none,
+        completed-at: none
+      }
+    )
+    { bounty-id: (get bounty-id acc), index: (+ (get index acc) u1) }
+  )
+)
+
 (define-public (create-bounty (title (string-ascii 100)) (description (string-ascii 500)) (reward uint) (duration uint))
   (let ((bounty-id (var-get next-bounty-id)))
     (asserts! (> reward u0) err-invalid-amount)
@@ -158,7 +257,19 @@
         status: "open",
         created-at: burn-block-height,
         completed-at: none,
-        expires-at: (+ burn-block-height duration)
+        expires-at: (+ burn-block-height duration),
+        milestone-count: u1,
+        milestones-completed: u0
+      }
+    )
+    (map-set milestones
+      { bounty-id: bounty-id, milestone-id: u0 }
+      {
+        description: (unwrap-panic (as-max-len? description u200)),
+        reward: reward,
+        status: "pending",
+        submitted-at: none,
+        completed-at: none
       }
     )
     (update-user-stats-created tx-sender reward)
@@ -301,6 +412,59 @@
     (let ((rated-user (if (is-eq tx-sender (get creator bounty)) assignee (get creator bounty))))
       (update-user-rating rated-user rating)
     )
+    (ok true)
+  )
+)
+
+(define-public (submit-milestone (bounty-id uint) (milestone-id uint))
+  (let (
+    (bounty (unwrap! (get-bounty bounty-id) err-not-found))
+    (milestone (unwrap! (get-milestone bounty-id milestone-id) err-milestone-not-found))
+  )
+    (asserts! (is-eq tx-sender (unwrap! (get assignee bounty) err-unauthorized)) err-unauthorized)
+    (asserts! (is-eq (get status milestone) "pending") err-invalid-status)
+    (asserts! (not (is-bounty-expired bounty-id)) err-bounty-expired)
+    (map-set milestones
+      { bounty-id: bounty-id, milestone-id: milestone-id }
+      (merge milestone {
+        status: "submitted",
+        submitted-at: (some burn-block-height)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (approve-milestone (bounty-id uint) (milestone-id uint))
+  (let (
+    (bounty (unwrap! (get-bounty bounty-id) err-not-found))
+    (milestone (unwrap! (get-milestone bounty-id milestone-id) err-milestone-not-found))
+    (assignee (unwrap! (get assignee bounty) err-not-found))
+    (milestone-reward (get reward milestone))
+    (platform-fee (calculate-platform-fee milestone-reward))
+    (payout (- milestone-reward platform-fee))
+    (new-completed-count (+ (get milestones-completed bounty) u1))
+  )
+    (asserts! (is-eq tx-sender (get creator bounty)) err-unauthorized)
+    (asserts! (is-eq (get status milestone) "submitted") err-invalid-status)
+    (try! (as-contract (stx-transfer? payout tx-sender assignee)))
+    (try! (as-contract (stx-transfer? platform-fee tx-sender contract-owner)))
+    (map-set milestones
+      { bounty-id: bounty-id, milestone-id: milestone-id }
+      (merge milestone {
+        status: "completed",
+        completed-at: (some burn-block-height)
+      })
+    )
+    (map-set bounties
+      { bounty-id: bounty-id }
+      (merge bounty {
+        milestones-completed: new-completed-count,
+        status: (if (is-eq new-completed-count (get milestone-count bounty)) "completed" (get status bounty)),
+        completed-at: (if (is-eq new-completed-count (get milestone-count bounty)) (some burn-block-height) (get completed-at bounty))
+      })
+    )
+    (update-user-stats-completed assignee payout)
     (ok true)
   )
 )
