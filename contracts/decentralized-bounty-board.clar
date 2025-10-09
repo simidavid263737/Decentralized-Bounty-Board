@@ -15,6 +15,7 @@
 (define-constant err-milestone-not-found (err u113))
 (define-constant err-milestone-completed (err u114))
 (define-constant err-invalid-milestone-count (err u115))
+(define-constant err-boost-too-small (err u116))
 
 (define-data-var next-bounty-id uint u1)
 (define-data-var platform-fee-rate uint u250)
@@ -32,7 +33,9 @@
     completed-at: (optional uint),
     expires-at: uint,
     milestone-count: uint,
-    milestones-completed: uint
+    milestones-completed: uint,
+    total-boosted: uint,
+    boost-count: uint
   }
 )
 
@@ -72,6 +75,14 @@
     status: (string-ascii 20),
     submitted-at: (optional uint),
     completed-at: (optional uint)
+  }
+)
+
+(define-map bounty-boosts
+  { bounty-id: uint, booster: principal }
+  {
+    amount: uint,
+    boosted-at: uint
   }
 )
 
@@ -137,6 +148,17 @@
       )
     }
     { total-milestones: u0, completed-milestones: u0, progress-percentage: u0 }
+  )
+)
+
+(define-read-only (get-boost (bounty-id uint) (booster principal))
+  (map-get? bounty-boosts { bounty-id: bounty-id, booster: booster })
+)
+
+(define-read-only (get-total-bounty-value (bounty-id uint))
+  (match (get-bounty bounty-id)
+    bounty (+ (get reward bounty) (get total-boosted bounty))
+    u0
   )
 )
 
@@ -208,7 +230,9 @@
         completed-at: none,
         expires-at: (+ burn-block-height duration),
         milestone-count: milestone-count,
-        milestones-completed: u0
+        milestones-completed: u0,
+        total-boosted: u0,
+        boost-count: u0
       }
     )
     (fold create-milestone-entry (map make-milestone-data milestone-descriptions milestone-rewards) { bounty-id: bounty-id, index: u0 })
@@ -259,7 +283,9 @@
         completed-at: none,
         expires-at: (+ burn-block-height duration),
         milestone-count: u1,
-        milestones-completed: u0
+        milestones-completed: u0,
+        total-boosted: u0,
+        boost-count: u0
       }
     )
     (map-set milestones
@@ -328,9 +354,11 @@
   (let (
     (bounty (unwrap! (get-bounty bounty-id) err-not-found))
     (assignee (unwrap! (get assignee bounty) err-not-found))
-    (reward (get reward bounty))
-    (platform-fee (calculate-platform-fee reward))
-    (payout (- reward platform-fee))
+    (base-reward (get reward bounty))
+    (boosted-amount (get total-boosted bounty))
+    (total-reward (+ base-reward boosted-amount))
+    (platform-fee (calculate-platform-fee total-reward))
+    (payout (- total-reward platform-fee))
   )
     (asserts! (is-eq tx-sender (get creator bounty)) err-unauthorized)
     (asserts! (is-eq (get status bounty) "submitted") err-invalid-status)
@@ -465,6 +493,49 @@
       })
     )
     (update-user-stats-completed assignee payout)
+    (ok true)
+  )
+)
+
+(define-public (boost-bounty (bounty-id uint) (amount uint))
+  (let (
+    (bounty (unwrap! (get-bounty bounty-id) err-not-found))
+    (existing-boost (get-boost bounty-id tx-sender))
+  )
+    (asserts! (> amount u0) err-boost-too-small)
+    (asserts! (or (is-eq (get status bounty) "open") (is-eq (get status bounty) "assigned")) err-invalid-status)
+    (asserts! (not (is-bounty-expired bounty-id)) err-bounty-expired)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (match existing-boost
+      boost (map-set bounty-boosts
+        { bounty-id: bounty-id, booster: tx-sender }
+        {
+          amount: (+ (get amount boost) amount),
+          boosted-at: burn-block-height
+        }
+      )
+      (begin
+        (map-set bounty-boosts
+          { bounty-id: bounty-id, booster: tx-sender }
+          {
+            amount: amount,
+            boosted-at: burn-block-height
+          }
+        )
+        (map-set bounties
+          { bounty-id: bounty-id }
+          (merge bounty {
+            boost-count: (+ (get boost-count bounty) u1)
+          })
+        )
+      )
+    )
+    (map-set bounties
+      { bounty-id: bounty-id }
+      (merge bounty {
+        total-boosted: (+ (get total-boosted bounty) amount)
+      })
+    )
     (ok true)
   )
 )
