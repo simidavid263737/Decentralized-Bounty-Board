@@ -1,0 +1,7 @@
+[network]
+name = "devnet"
+node_rpc_address = "http://localhost:20443"
+
+[accounts.deployer]
+mnemonic = "twice kind fence tip hidden tilt action fragile skin nothing glory cousin green tomorrow spring wrist shed math olympic multiply hip blue scout claw"
+balance = 100000000000000
