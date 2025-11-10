@@ -540,6 +540,28 @@
   )
 )
 
+(define-public (increase-bounty-reward (bounty-id uint) (amount uint))
+  (let (
+    (bounty (unwrap! (get-bounty bounty-id) err-not-found))
+    (creator (get creator bounty))
+    (status (get status bounty))
+    (new-reward (+ (get reward bounty) amount))
+  )
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (is-eq tx-sender creator) err-unauthorized)
+    (asserts! (or (is-eq status "open") (is-eq status "assigned")) err-invalid-status)
+    (asserts! (not (is-bounty-expired bounty-id)) err-bounty-expired)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (map-set bounties
+      { bounty-id: bounty-id }
+      (merge bounty {
+        reward: new-reward
+      })
+    )
+    (ok true)
+  )
+)
+
 (define-public (expire-bounty (bounty-id uint))
   (let (
     (bounty (unwrap! (get-bounty bounty-id) err-not-found))
